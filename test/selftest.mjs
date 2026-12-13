@@ -5,10 +5,8 @@
 // Everything below is the real thing: a real cordis Context, the real tool
 // registry, the real `glob`/`grep` plugins from `@deepseek-ai/dsh-tool-fs-search`,
 // the real local subprocess provider, and the real timeout policy — the last one
-// matters, because it is what replaces `exec.signal` and breaks the naive way of
-// linking a spawn back to its arguments. Only `workingDirectory` and `spillStore`
-// are supplied here, and the spill store is a spy so the test can prove the
-// official spill still fires.
+// matters because it replaces `exec.signal`. The spill store is a spy so the test
+// can prove the official spill still fires; the non-local transport below is a stub.
 //
 // Set DSH_BENCH=<dir> to also run the benchmark against a large real tree.
 import fs from 'node:fs'
@@ -25,6 +23,9 @@ if (!PACKAGES || !fs.existsSync(PACKAGES)) {
 const anchor = pathToFileURL(path.join(PACKAGES, '__anchor__.js')).href
 registerHooks({
   resolve(specifier, context, next) {
+    if (specifier.startsWith('@deepseek-ai/')) {
+      try { return next(specifier, { ...context, parentURL: anchor }) } catch {}
+    }
     try {
       return next(specifier, context)
     } catch (error) {
@@ -36,7 +37,11 @@ registerHooks({
 
 const { Context } = await import('@deepseek-ai/cordis')
 const { default: ToolRuntime } = await import('@deepseek-ai/dsh-tools')
-const NativeExecutor = await import('@deepseek-ai/dsh-tool-executor-native')
+const NativeRegistry = await import('@deepseek-ai/dsh-tool-registry-native')
+const { PtcToolRegistry } = await import('@deepseek-ai/dsh-tool-registry-ptc')
+const { ToolStep } = await import('@deepseek-ai/dsh-tools/pipeline')
+const { default: SessionData } = await import('@deepseek-ai/dsh-session-data-persisted')
+const { default: SessionProjections } = await import('@deepseek-ai/dsh-session-projection')
 const { default: SystemPrompt } = await import('@deepseek-ai/dsh-system-prompt')
 const { default: LocalSubprocess } = await import('@deepseek-ai/dsh-subprocess-local')
 const timeoutPolicy = await import('@deepseek-ai/dsh-tool-call-timeout-policy')
@@ -108,12 +113,11 @@ const resetSpawns = () => { spawns.length = 0 }
 
 async function host() {
   const ctx = new Context()
+  await ctx.plugin(SessionData, {})
+  await ctx.plugin(SessionProjections, {})
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime, {})
-  // DSH 0.2.2 moved tool dispatch into a selectable executor. Without one the
-  // `tools` service cannot describe or run anything, so both `assemble()` and
-  // `execute()` throw `ToolExecutorUnavailableError`.
-  await ctx.plugin(NativeExecutor, {})
+  const root = await ctx.plugin(NativeRegistry, {})
   await ctx.plugin(LocalSubprocess, {})
   await ctx.plugin(timeoutPolicy, {})
   ctx.provide('workingDirectory', { ensure: async () => tmp })
@@ -124,12 +128,10 @@ async function host() {
       return { locator, retrievalHint: 'read it with the read tool' }
     },
   })
-  await ctx.plugin(fsSearch, { sampleOverCapGlobResults: false })
+  const search = await ctx.plugin(fsSearch, { sampleOverCapGlobResults: false })
+  check('unpatched glob has only official parameters', Object.keys(ctx.tools.get('glob').parameters.properties), ['pattern', 'path'])
 
-  // Installed BEFORE the plugin loads, so the plugin wraps this spy rather than
-  // the other way round: every recorded spec is the one the provider actually
-  // received. (`ctx.inject` runs as an effect, not inline with `ctx.plugin`, so
-  // the wait below is what makes the ordering deterministic.)
+  // Every recorded spec is the one the real subprocess provider received.
   const providerSpawn = ctx.subprocess.spawn.bind(ctx.subprocess)
   const spy = (spec) => {
     spawns.push(spec)
@@ -137,23 +139,19 @@ async function host() {
   }
   ctx.subprocess.spawn = spy
 
-  await ctx.plugin(plugin, {})
-  for (let i = 0; i < 200 && ctx.subprocess.spawn === spy; i++) await new Promise((r) => setTimeout(r, 5))
-  return ctx
+  const patch = await ctx.plugin(plugin, {})
+  return { ctx, root, search, patch }
 }
 
-const ctx = await host()
-// DSH 0.2.2 replaced the single-call `tools.execute({name, arguments, …})` with a
-// batch: `{ calls, agent, signal }` returning `{ results }`. The helper keeps the
-// old call shape at every site below and unwraps the single result here.
+const { ctx, root, search, patch } = await host()
+process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }))
+const agent = { id: 'sess-selftest', session: { id: 'sess-selftest', header: { id: 'sess-selftest', cwd: tmp }, append: () => ({ seq: 0 }) } }
 const call = async (name, args, extra = {}) => {
   const callId = `${name}-${Math.random().toString(36).slice(2)}`
   const batch = await ctx.get('tools').execute({
-    calls: [{ type: 'tool_call', id: callId, name, arguments: JSON.stringify(args) }],
+    calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }],
     signal: new AbortController().signal,
-    // DSH 0.2.2's `trySaveFormattedResult` reads `agent.session.header.id` to
-    // attribute the spill; without it the official tool skips the save.
-    agent: { session: { header: { id: 'sess-selftest', cwd: tmp }, append: () => ({ seq: 0 }) } },
+    agent,
     ...extra,
   })
   const result = batch.results[0]?.result
@@ -164,7 +162,8 @@ const textOf = (result) => (result.isError ? `ERROR ${result.error?.message}` : 
 
 // ---------------------------------------------------------------- 1. schema
 console.log('--- schema projection ---')
-const assembly = await ctx.get('systemPrompt').assemble({})
+const toolStep = ToolStep.capture(ctx.tools, agent)
+const assembly = await ctx.systemPrompt.assemble({ scope: agent, toolStep })
 const byName = new Map(assembly.tools.map((tool) => [tool.name, tool]))
 const propsOf = (n) => Object.keys(byName.get(n)?.parameters?.properties ?? {})
 check('glob gains exactly `follow`', propsOf('glob'), ['pattern', 'path', 'follow'])
@@ -173,16 +172,9 @@ check('glob required unchanged', byName.get('glob')?.parameters?.required, ['pat
 check('grep required unchanged', byName.get('grep')?.parameters?.required, ['pattern'])
 check('glob had no duplicate schemas', assembly.tools.filter((t) => t.name === 'glob').length, 1)
 check('grep had no duplicate schemas', assembly.tools.filter((t) => t.name === 'grep').length, 1)
-// The official definition must not have been mutated in place. The plugin's
-// fields are added to the *visible* view only, so `tools.get()` (which reads the
-// registered definition) still reports the official parameter list.
 const officialGlob = ctx.get('tools').get('glob')
-check('official glob definition untouched', Object.keys(officialGlob.parameters.properties), ['pattern', 'path'])
-checkThat(
-  'widened view did not mutate the official object',
-  !Object.hasOwn(byName.get('glob').parameters.properties, 'follow') || officialGlob !== byName.get('glob'),
-  'view entry must be a copy',
-)
+checkThat('admitted step keeps the registered definition identity', toolStep.declarations.includes(officialGlob))
+checkThat('remote options are explicitly advertised as local only', byName.get('grep').parameters.properties.context.description.startsWith('Local host only.'))
 
 // ---------------------------------------------------------------- 2. argv
 console.log('\n--- argv rewriting ---')
@@ -290,9 +282,7 @@ if (linkWorks) {
   console.log('  (skipped: this platform refused to create the link)')
 }
 
-// A dangling link under `--follow` makes ripgrep exit 2, which the tool maps to
-// a failed search and throws the collected output away. The wrapper has to
-// normalize exactly that case, and only that case.
+// DSH 0.3 reports a partial result only when an exit-2 run also found matches.
 console.log('\n--- a dangling link does not discard a completed search ---')
 const broken = mk('broken')
 write(path.join(broken, 'keep.txt'), 'keep\n')
@@ -305,8 +295,11 @@ try {
 if (danglingWorks) {
   const withDangling = await call('glob', { pattern: '*.txt', path: 'broken' })
   checkThat('dangling link: search still returns', !withDangling.isError && textOf(withDangling).includes('keep.txt'), textOf(withDangling))
+  checkThat('dangling link: result is marked incomplete', textOf(withDangling).includes('Incomplete result'), textOf(withDangling))
   const grepDangling = await call('grep', { pattern: 'keep', path: 'broken' })
   checkThat('dangling link: grep still returns', !grepDangling.isError && textOf(grepDangling).includes('keep'), textOf(grepDangling))
+  const noMatch = await call('grep', { pattern: 'absent', path: 'broken' })
+  checkThat('dangling link: no matches is still a search failure', noMatch.isError, textOf(noMatch))
 } else {
   console.log('  (skipped: this platform refused to create the dangling link)')
 }
@@ -425,6 +418,34 @@ await other.waitForExit?.()
 check('unrelated spawn output intact', otherRead.text, 'hi')
 checkThat('unrelated spawn got no --follow', !lastSpawn().argv.includes('--follow'))
 
+// ---------------------------------------------------------------- 8b. execution hosts
+console.log('\n--- non-local calls keep the official search path ---')
+const remoteArgs = []
+ctx.provide('execHosts', {
+  handle: (id) => id,
+  define: () => async (host, input) => {
+    remoteArgs.push({ host, ...input })
+    return { exitCode: 0, signal: null, stdout: 'remote.txt\n', stderr: '', stdoutTruncated: false, stderrTruncated: false, workdir: '/remote' }
+  },
+})
+const remoteTool = { ...officialGlob, origin: officialGlob, resolveHost: () => ({ id: 'test-remote', cwd: '/remote' }) }
+const hostRegistry = {
+  include(source) { this.source = source; return () => {} },
+  get(name, scope) { return name === 'glob' ? remoteTool : this.source.get(name, scope) },
+  getAll(scope) { return this.source.getAll(scope).map((tool) => tool.name === 'glob' ? remoteTool : tool) },
+  register() { throw new Error('test registry accepts only the root') },
+}
+const unmountHosts = ctx.tools.setHosts(hostRegistry)
+resetSpawns()
+const remote = await call('glob', { pattern: '*.txt' })
+checkThat('remote search returns the official response', !remote.isError && textOf(remote).includes('remote.txt'), textOf(remote))
+checkThat('remote argv retains official sort without --follow', remoteArgs[0]?.argv.includes('--sort=modified') && !remoteArgs[0]?.argv.includes('--follow'))
+const remoteEnhanced = await call('glob', { pattern: '*.txt', follow: true })
+checkThat('remote search rejects unsupported options before running', remoteEnhanced.isError && textOf(remoteEnhanced).includes('Only the local host'), textOf(remoteEnhanced))
+check('only the ordinary call used the remote transport', remoteArgs.length, 1)
+check('neither remote call spawned locally', spawns.length, 0)
+await unmountHosts()
+
 // ---------------------------------------------------------------- 9. optional benchmark
 const bench = process.env.DSH_BENCH
 if (bench !== undefined && fs.existsSync(bench)) {
@@ -437,6 +458,19 @@ if (bench !== undefined && fs.existsSync(bench)) {
     console.log(`  ${pattern}: ${elapsed} ms, ${shown?.[2] ?? textOf(result).split('\n').length} hits`)
   }
 }
+
+// ---------------------------------------------------------------- 9b. PTC declarations and lifecycle
+const ptc = new PtcToolRegistry(ctx, { name: 'run_code', runtime: { language: 'typescript', programFormat: 'function-body' } })
+await root.dispose()
+const unmountPtc = ptc.mountRoot()
+const getSdk = () => ptc.renderSdk(ToolStep.capture(ctx.tools, agent))
+checkThat('PTC SDK exposes widened grep options', /ignoreCase\?/.test(getSdk()) && /context\?/.test(getSdk()))
+await search.restart()
+checkThat('official search reload keeps one enhanced binding', ptc.bindings(agent).filter((tool) => tool.name === 'grep').length === 1 && /context\?/.test(getSdk()))
+await patch.dispose()
+checkThat('plugin disposal restores original PTC bindings', !/ignoreCase\?/.test(getSdk()) && !/follow\?/.test(getSdk()))
+await unmountPtc()
+await ctx.fiber.dispose()
 
 // ---------------------------------------------------------------- report
 console.log(`\n${passed} passed, ${failures.length} failed`)

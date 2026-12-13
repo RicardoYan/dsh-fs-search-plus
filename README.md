@@ -7,14 +7,14 @@ DSH 自带的两个搜索工具用内置 ripgrep，参数是固定的。这个�
 ## 安装
 
 ```sh
-dsh plugin --profile desktop add github:RicardoYan/dsh-fs-search-plus#v0.2.3
+dsh plugin --profile desktop add github:RicardoYan/dsh-fs-search-plus#v0.2.4
 ```
 
-Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
+在 DSH `0.3.0-rc.1` 上验证。Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
 
 卸载：`dsh plugin --profile desktop remove dsh-fs-search-plus`
 
-装完不用配置，所有行为通过工具参数控制。
+装完不用配置，不会改写 Agent 预设。增强只对本机执行生效；远程执行仍走 DSH 自带的搜索，不接受下面这些增强参数。
 
 ## `glob`
 
@@ -43,11 +43,11 @@ Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重�
 
 **`follow` 会把链接里的文件也搜进来。** 如果仓库用 pnpm，`node_modules` 里的依赖包本身是链接，跟着走会让结果大很多；对 `glob **/*` 这种全量查询，可能超出工具单次输出的上限而报错。遇到就收窄 `pattern`，或传 `follow: false`。
 
-**树里有断链时也能正常返回结果。** 跟随链接后，任何一个断链都会让底层工具把整次搜索判为失败；插件只在这种情况把结果救回来。搜索目录不存在、正则写错仍然照常报错。
+**断链导致搜索不完整时，DSH 保留已找到的结果并提示不完整。** 如果没有可返回的结果，或搜索目录不存在、正则写错，仍然会报错。
 
 ## 适用版本
 
-`@deepseek-ai/dsh` `>=0.2.2-rc.5 <0.3.0-0`。依赖 DSH 的内部接口，改用其他版本前先确认。
+`@deepseek-ai/dsh` `>=0.3.0-rc.1 <0.4.0-0`。依赖 DSH 的内部接口，改用其他版本前先确认。
 
 ## 许可证
 
