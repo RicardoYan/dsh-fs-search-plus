@@ -6,11 +6,15 @@ DSH 自带的两个搜索工具用内置 ripgrep，参数是固定的。这个�
 
 ## 安装
 
+`0.2.9` 适用于 DSH `>=0.4.0-rc.1 <0.5.0-0`。安装已发布版本：
+
 ```sh
-dsh plugin --profile desktop add github:RicardoYan/dsh-fs-search-plus#v0.2.8
+dsh plugin --profile desktop add "github:RicardoYan/dsh-fs-search-plus#v0.2.9"
 ```
 
-在 DSH `0.3.0-rc.5` 上验证。Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
+Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
+
+仍使用 DSH `0.3.0-rc.5` 的用户可继续安装已发布的 `github:RicardoYan/dsh-fs-search-plus#v0.2.8`。
 
 卸载：`dsh plugin --profile desktop remove dsh-fs-search-plus`
 
@@ -47,7 +51,7 @@ dsh plugin --profile desktop add github:RicardoYan/dsh-fs-search-plus#v0.2.8
 
 ## 适用版本
 
-`@deepseek-ai/dsh` `>=0.3.0-rc.5 <0.4.0-0`。依赖 DSH 的内部接口，改用其他版本前先确认。
+`@deepseek-ai/dsh` `>=0.4.0-rc.1 <0.5.0-0`。依赖 DSH 的内部接口，改用其他版本前先确认。
 
 ## 许可证
 
